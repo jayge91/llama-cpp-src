@@ -18,7 +18,9 @@ export PATH="/usr/local/sbin:/usr/local/bin:${PATH}"
 SERVICE="${LLAMA_SERVICE:-llama-cpp}"
 BIN="${LLAMA_BIN_DIR:-/opt/llama-cpp}"
 ENV_FILE="${LLAMA_ENV_FILE:-/opt/llama-cpp.env}"
-# Testing hook: any command that prints journal lines in `-o short-unix` form.
+# Not a systemd service (e.g. a hand-started server logging to a file):
+#   LLAMA_TOP_LOG_CMD  any command printing lines as `<epoch> <host> <proc>: <log line>`
+#   LLAMA_TOP_PID_FILE file holding the server's PID (for CPU/RAM)
 LOG_CMD="${LLAMA_TOP_LOG_CMD:-journalctl -u $SERVICE -o short-unix -n 5000 --no-pager -f}"
 
 ROWS="" ONCE=0
@@ -33,9 +35,16 @@ while (($#)); do
 done
 
 STATE="$(mktemp -d)"
+# The log reader (journalctl -f / tail -F) and the awk parser sit several levels
+# below this shell; stop the whole tree, or they outlive llama-top.
+killtree() {
+  local child
+  for child in $(pgrep -P "$1" 2>/dev/null); do killtree "$child"; done
+  kill "$1" 2>/dev/null
+}
 cleanup() {
-  [[ -n "${PARSER_PID:-}" ]] && kill "$PARSER_PID" 2>/dev/null
-  pkill -P $$ 2>/dev/null
+  [[ -n "${PARSER_PID:-}" ]] && killtree "$PARSER_PID"
+  for c in $(pgrep -P $$ 2>/dev/null); do killtree "$c"; done
   rm -rf "$STATE"
   ((ONCE)) || { tput cnorm 2>/dev/null; tput rmcup 2>/dev/null; }
 }
@@ -110,7 +119,11 @@ parse() {
 envval() { sed -n "s/^$1=//p" "$ENV_FILE" 2>/dev/null | tail -1; }
 MODEL="$(envval LLAMA_ARG_HF_REPO)"; [[ -z "$MODEL" ]] && MODEL="$(basename "$(envval LLAMA_ARG_MODEL)" 2>/dev/null)"
 BUILD="$(cat "$BIN/.ref" 2>/dev/null || echo ?) ($(cat "$BIN/.backend" 2>/dev/null || echo ?)$([[ "$(envval LLAMA_ARG_DEVICE)" == none ]] && echo ', serving on CPU'))"
-CFG="threads $(envval LLAMA_ARG_THREADS || true)  batch $(envval LLAMA_ARG_UBATCH || true)  ctx $(envval LLAMA_ARG_CTX_SIZE || true)"
+CFG=""
+for kv in threads:LLAMA_ARG_THREADS batch:LLAMA_ARG_UBATCH ctx:LLAMA_ARG_CTX_SIZE; do
+  v="$(envval "${kv#*:}")"; [[ -n "$v" ]] && CFG+="${CFG:+  }${kv%%:*} $v"
+done
+[[ -z "$CFG" ]] && CFG="defaults"
 TICK="$(getconf CLK_TCK 2>/dev/null || echo 100)"
 NTHREADS="$(envval LLAMA_ARG_THREADS)"; [[ "$NTHREADS" =~ ^[1-9][0-9]*$ ]] || NTHREADS="$(nproc)"
 
@@ -124,7 +137,11 @@ LAST_CPU="" LAST_T="" PROC=""
 # Runs in the main shell (not $(...)) so the CPU delta state survives between frames.
 proc_update() {
   local pid cpu="" rss="" now ticks
-  pid="$(systemctl show -p MainPID --value "$SERVICE" 2>/dev/null)"
+  if [[ -n "${LLAMA_TOP_PID_FILE:-}" ]]; then
+    pid="$(cat "$LLAMA_TOP_PID_FILE" 2>/dev/null)"
+  else
+    pid="$(systemctl show -p MainPID --value "$SERVICE" 2>/dev/null)"
+  fi
   if [[ -n "$pid" && "$pid" != 0 && -r "/proc/$pid/stat" ]]; then
     ticks="$(awk '{print $14 + $15}' "/proc/$pid/stat")"
     now="$(date +%s.%N)"
@@ -205,12 +222,19 @@ render() {
 
 # ── run ──────────────────────────────────────────────────────────────────────
 command -v journalctl >/dev/null || [[ -n "${LLAMA_TOP_LOG_CMD:-}" ]] || { echo "journalctl not found" >&2; exit 1; }
-( eval "$LOG_CMD" 2>/dev/null | parse ) &
+( eval "$LOG_CMD" 2>/dev/null | parse 2>/dev/null ) &
 PARSER_PID=$!
 
 if ((ONCE)); then
-  # Give the parser a moment to read the backlog, then print one frame.
-  for _ in 1 2 3 4 5 6 7 8 9 10; do sleep 0.2; [[ -e "$STATE/requests" || -e "$STATE/slots" ]] && break; done
+  # Wait until the parser has worked through the backlog (state files unchanged
+  # for 0.6 s, at most 15 s), then print one frame.
+  last="" quiet=0
+  for _ in $(seq 1 75); do
+    sleep 0.2
+    now="$(stat -c '%i %s %n' "$STATE"/* 2>/dev/null | md5sum)"
+    if [[ "$now" == "$last" ]]; then ((++quiet >= 3)) && break; else quiet=0; fi
+    last="$now"
+  done
   proc_update; sleep 0.5; proc_update
   render
   exit 0
