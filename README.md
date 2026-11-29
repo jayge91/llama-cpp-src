@@ -142,5 +142,5 @@ checks for this so you find out right away:
 - **CPU-specific build:** `GGML_NATIVE=ON` tunes the build to the host CPU. If the
   container moves to a different CPU, run `LLAMA_FORCE=1 update`.
 - **Security:** the web UI and API have no authentication by default. Set
-  `LLAMA_ARG_API_KEY` in `/opt/llama-cpp.env`, or keep the container firewalled to your
+  `LLAMA_API_KEY` in `/opt/llama-cpp.env`, or keep the container firewalled to your
   LAN.

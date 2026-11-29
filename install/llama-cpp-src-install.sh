@@ -135,10 +135,11 @@ $([[ -n "$var_batch" ]] && printf 'LLAMA_ARG_BATCH=%s\nLLAMA_ARG_UBATCH=%s' "$va
 #LLAMA_GPU_ALERT_WEBHOOK=http://homeassistant.local:8123/api/webhook/llama-gpu
 EOF
 if [[ -n "$var_api_key" ]]; then
-  echo "LLAMA_ARG_API_KEY=${var_api_key}" >>/opt/llama-cpp.env
+  echo "LLAMA_API_KEY=${var_api_key}" >>/opt/llama-cpp.env
 else
-  # An empty LLAMA_ARG_API_KEY makes llama-server demand an empty bearer token.
-  echo "#LLAMA_ARG_API_KEY=" >>/opt/llama-cpp.env
+  # An empty LLAMA_API_KEY makes llama-server demand an empty bearer token.
+  # (Not LLAMA_ARG_API_KEY: llama-server ignores that name for --api-key.)
+  echo "#LLAMA_API_KEY=" >>/opt/llama-cpp.env
 fi
 chmod 600 /opt/llama-cpp.env
 if [[ "$var_backend" == "vulkan" ]]; then

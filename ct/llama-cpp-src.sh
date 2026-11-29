@@ -79,6 +79,13 @@ function update_script() {
   # Older installs: put the tools on PATH for pct enter shells.
   grep -qs 'llama-cpp-src: PATH' /root/.bashrc ||
     echo 'export PATH="/usr/local/sbin:/usr/local/bin:$PATH" # llama-cpp-src: PATH' >>/root/.bashrc
+  # Older installs: llama-server reads the key from LLAMA_API_KEY, not LLAMA_ARG_API_KEY,
+  # so a key under the old name was silently ignored (API left open).
+  if grep -q '^LLAMA_ARG_API_KEY=' /opt/llama-cpp.env 2>/dev/null && ! grep -q '^LLAMA_API_KEY=' /opt/llama-cpp.env; then
+    sed -i 's/^LLAMA_ARG_API_KEY=/LLAMA_API_KEY=/' /opt/llama-cpp.env
+    msg_warn "API key was set under LLAMA_ARG_API_KEY (ignored by llama-server); renamed to LLAMA_API_KEY"
+    systemctl restart llama-cpp
+  fi
   # Older installs: hook the GPU check into the service start.
   if ! grep -q llama-gpu-check /etc/systemd/system/llama-cpp.service 2>/dev/null; then
     sed -i '/^ExecStart=/i ExecStartPre=-/usr/local/bin/llama-gpu-check --quiet' /etc/systemd/system/llama-cpp.service
