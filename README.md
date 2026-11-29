@@ -32,7 +32,9 @@ bash -c "$(curl -fsSL https://<raw-base>/ct/llama-cpp-src.sh)"
 
 - **Wizard:** pick a backend (`auto`, `vulkan` or `cpu`) and what to track: `release`
   (latest vX.Y.Z tag) or `master` (newest code, may break).
-- **GPU:** keep GPU passthrough on so the iGPU (`/dev/dri`) reaches the container.
+- **GPU:** keep GPU passthrough on so the iGPU (`/dev/dri`) reaches the container. If the
+  iGPU has no integer dot product (Intel Gen9 such as the UHD 630), the installer still builds
+  with Vulkan but serves from the CPU, because that's faster. See "Tuning for fast responses".
 - **Without the wizard**, set the choices up front:
   `var_backend=vulkan var_track=release var_cpu=12 bash -c "$(curl ...)"`
 - **First build time:** about 10–25 min with 6 cores. Later builds go through ccache and
@@ -89,6 +91,28 @@ Each model is run in these configurations:
 The benchmark stops the service while it runs and starts it again afterwards. Results are
 saved to `/opt/llama-cpp_data/bench/`. Put the winning settings in `/opt/llama-cpp.env`
 (`LLAMA_ARG_N_GPU_LAYERS`, `LLAMA_ARG_N_CPU_MOE`), then `systemctl restart llama-cpp`.
+
+## Tuning for fast responses
+
+The installer writes these defaults to `/opt/llama-cpp.env`. Each one came from measurements
+on an i5-10500T with UHD 630, CPU only, using LFM2-8B-A1B Q4_K_M:
+
+| Setting | Default | Why |
+|---|---|---|
+| `LLAMA_ARG_N_GPU_LAYERS` / `LLAMA_ARG_DEVICE` | `0` / `none` on an iGPU without int dot product | That iGPU managed 28 t/s prompt and 10 t/s reply. The CPU managed 113 and 29. |
+| `LLAMA_ARG_THREADS` | Physical cores the container can use | Hyperthreads cost about 15% reply speed and made results noisier. |
+| `LLAMA_ARG_BATCH` / `LLAMA_ARG_UBATCH` | `64` when serving from the CPU | Keeps the prompt cache useful on hybrid models (see below). |
+
+- **Give the container every host thread anyway.** With `cores: 6` on a 6-core/12-thread
+  CPU, the container can end up on hyperthread pairs. Prompt speed was 73 t/s that way and
+  113 t/s with all 12 threads visible.
+- **Hybrid models and the prompt cache:** LFM2, Granite 4.0 H and similar models can only
+  reuse the cache up to a checkpoint about one batch before the end of the previous prompt.
+  With the default batch of 512, each request re-read about 512 tokens (4.6 s). With 64 it
+  re-reads about 64 (0.7 s), and cold prompts are about 8% slower. On a real GPU, leave
+  these unset.
+- **Check the cache:** send the same long system prompt twice with different questions and
+  compare `timings.cache_n` (tokens reused) with `timings.prompt_n` (tokens processed).
 
 ## GPU watchdog (host kernel/driver changes)
 

@@ -60,8 +60,47 @@ $STD /usr/local/bin/llama-cpp-build --backend "$var_backend" --track "$var_track
 msg_ok "Built llama.cpp ($(cut -c1-9 /opt/llama-cpp_data/.commit), $(cat /opt/llama-cpp_data/.ref))"
 
 msg_info "Configuring llama.cpp"
+
+# Physical cores among the CPUs this container may use. Hyperthreads slow
+# generation down and add jitter, so llama.cpp gets one thread per core.
+physical_cores() {
+  local list cpu a b key n=0
+  local -A seen=()
+  list="$(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' /proc/self/status)"
+  local IFS=,
+  for cpu in $list; do
+    a="${cpu%-*}" b="${cpu#*-}"
+    for ((c = a; c <= b; c++)); do
+      key="$(cat /sys/devices/system/cpu/cpu$c/topology/physical_package_id 2>/dev/null):$(cat /sys/devices/system/cpu/cpu$c/topology/core_id 2>/dev/null)"
+      [[ "$key" == ":" ]] && key="cpu$c"
+      [[ -n "${seen[$key]:-}" ]] || { seen[$key]=1; n=$((n + 1)); }
+    done
+  done
+  ((n > 0)) && echo "$n" || nproc
+}
+var_threads="${var_threads:-$(physical_cores)}"
+
+# An integrated GPU without integer dot product (e.g. Intel Gen9 UHD 630) runs
+# quantized models far slower than the CPU it shares memory and power with:
+# measured on an i5-10500T, 28 vs 113 t/s prompt and 10 vs 29 t/s generation.
+# Keep the Vulkan build for experiments, but serve from the CPU by default.
+var_device=""
+if [[ "$var_backend" == "vulkan" && -z "$var_offload_layers" ]]; then
+  VK_INFO="$(/opt/llama-cpp/llama-server --list-devices 2>&1 | grep -m1 'ggml_vulkan: 0 =' || true)"
+  if [[ "$VK_INFO" == *"uma: 1"* && "$VK_INFO" == *"int dot: 0"* ]]; then
+    var_offload_layers=0
+    var_device=none
+    msg_warn "iGPU has no integer dot product - serving from the CPU (faster here). Compare with: llama-benchmark"
+  fi
+fi
 if [[ -z "$var_offload_layers" ]]; then
   [[ "$var_backend" == "cpu" ]] && var_offload_layers=0 || var_offload_layers=999
+fi
+# Small batches only pay off on the CPU; GPUs want big ones (see the env comment).
+if [[ "$var_offload_layers" == "0" ]]; then
+  var_batch="${var_batch:-64}"
+else
+  var_batch="${var_batch:-}"
 fi
 cat <<EOF >/opt/llama-cpp.env
 LLAMA_ARG_HOST=0.0.0.0
@@ -76,8 +115,21 @@ LLAMA_CACHE=/opt/llama-cpp_data/models
 LLAMA_ARG_CTX_SIZE=${var_ctx_size}
 # 0 = CPU only, 999 = everything on the GPU. Tune with: llama-benchmark
 LLAMA_ARG_N_GPU_LAYERS=${var_offload_layers}
+# none = don't touch the GPU at all (with 0 layers it would still do prompt work)
+$([[ -n "$var_device" ]] && echo "LLAMA_ARG_DEVICE=${var_device}" || echo "#LLAMA_ARG_DEVICE=none")
 # MoE: keep N layers' experts on the CPU (attention stays on the GPU)
 #LLAMA_ARG_N_CPU_MOE=99
+
+# One thread per physical core (hyperthreads make generation slower). Give the
+# container all host threads anyway so these land on separate cores.
+LLAMA_ARG_THREADS=${var_threads}
+
+# Hybrid models (LFM2, Granite 4.0 H, Qwen3-Next, ...) can only reuse the prompt
+# cache up to a checkpoint about one batch before the end of the previous
+# prompt. Small batches keep that close: 64 re-reads ~64 tokens per request
+# (~0.7 s) instead of ~512 (~4.6 s), for ~8% slower cold prompts on the CPU.
+# On a real GPU leave these unset; big batches matter much more there.
+$([[ -n "$var_batch" ]] && printf 'LLAMA_ARG_BATCH=%s\nLLAMA_ARG_UBATCH=%s' "$var_batch" "$var_batch" || printf '#LLAMA_ARG_BATCH=64\n#LLAMA_ARG_UBATCH=64')
 
 # Optional: Home Assistant webhook hit when the GPU disappears or comes back
 #LLAMA_GPU_ALERT_WEBHOOK=http://homeassistant.local:8123/api/webhook/llama-gpu
