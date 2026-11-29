@@ -76,6 +76,9 @@ function update_script() {
       msg_warn "Could not refresh ${t}; using the installed copy"
     fi
   done
+  # Older installs: put the tools on PATH for pct enter shells.
+  grep -qs 'llama-cpp-src: PATH' /root/.bashrc ||
+    echo 'export PATH="/usr/local/sbin:/usr/local/bin:$PATH" # llama-cpp-src: PATH' >>/root/.bashrc
   # Older installs: hook the GPU check into the service start.
   if ! grep -q llama-gpu-check /etc/systemd/system/llama-cpp.service 2>/dev/null; then
     sed -i '/^ExecStart=/i ExecStartPre=-/usr/local/bin/llama-gpu-check --quiet' /etc/systemd/system/llama-cpp.service

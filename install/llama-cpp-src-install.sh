@@ -48,6 +48,9 @@ curl -fsSL "${COMMUNITY_SCRIPTS_URL}/tools/llama-benchmark.sh" -o /usr/local/bin
 curl -fsSL "${COMMUNITY_SCRIPTS_URL}/tools/llama-gpu-check.sh" -o /usr/local/bin/llama-gpu-check
 chmod +x /usr/local/bin/llama-cpp-build /usr/local/bin/llama-benchmark /usr/local/bin/llama-gpu-check
 mkdir -p /opt/llama-cpp_data/models
+# pct enter / lxc-attach shells start without /usr/local/bin, where these tools live.
+grep -qs 'llama-cpp-src: PATH' /root/.bashrc ||
+  echo 'export PATH="/usr/local/sbin:/usr/local/bin:$PATH" # llama-cpp-src: PATH' >>/root/.bashrc
 echo "$var_backend" >/opt/llama-cpp_data/.backend
 echo "$var_track" >/opt/llama-cpp_data/.track
 msg_ok "Fetched build tools"

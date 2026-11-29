@@ -47,9 +47,10 @@ BENCH="$BIN/llama-bench"
 [[ -x "$BENCH" ]] || { echo "llama-bench not found at $BENCH" >&2; exit 1; }
 
 if ((${#MODELS[@]} == 0 && ${#HF[@]} == 0)); then
-  shopt -s nullglob
-  MODELS=("$LLAMA_CACHE"/*.gguf)
-  shopt -u nullglob
+  # -hf downloads land in a nested HF cache (models--org--repo/snapshots/<rev>/x.gguf),
+  # so search recursively. Skip vision projectors and every shard after the first.
+  mapfile -t MODELS < <(find "$LLAMA_CACHE" -name '*.gguf' ! -name '*mmproj*' 2>/dev/null |
+    grep -vE -- '-[0-9]{5}-of-[0-9]{5}\.gguf$|-00001-of-' ; find "$LLAMA_CACHE" -name '*-00001-of-*.gguf' 2>/dev/null)
   ((${#MODELS[@]})) || { echo "No models in $LLAMA_CACHE - pass a .gguf path or -hf org/repo:QUANT" >&2; exit 1; }
 fi
 
