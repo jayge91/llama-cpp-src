@@ -67,7 +67,7 @@ COMMON=(-p "$P" -n "$N" -r "$R" -o md)
 [[ -n "$T" ]] && COMMON+=(-t "$T")
 
 HAS_GPU=0
-"$BENCH" --list-devices 2>/dev/null | grep -qiE 'vulkan|gpu' && HAS_GPU=1
+"$BENCH" --list-devices 2>/dev/null | grep -qiE 'vulkan|cuda|gpu' && HAS_GPU=1
 
 {
   echo "# llama.cpp benchmark - $(hostname) - $(date -Is)"
@@ -99,10 +99,10 @@ bench_one() { # display-name, model args...
   if ((HAS_GPU)); then
     run "GPU sweep (ngl 0 / 8 / 16 / all)" "$@" -ngl 0,8,16,99
     if is_moe "${@: -1}"; then
-      run "MoE split: attention on iGPU, experts on CPU" "$@" -ngl 99 -ncmoe 99
+      run "MoE split: attention on GPU, experts on CPU" "$@" -ngl 99 -ncmoe 99
     fi
   else
-    echo -e "\n_No GPU device visible - CPU only. Build with: llama-cpp-build --backend vulkan_" | tee -a "$OUT"
+    echo -e "\n_No GPU device visible - CPU only. Build with: llama-cpp-build --backend cuda (NVIDIA) or vulkan_" | tee -a "$OUT"
   fi
 }
 

@@ -2,7 +2,7 @@
 # ==============================================================================
 # llama-gpu-check — warn loudly when a GPU build can't see its GPU.
 #
-# A Vulkan build of llama.cpp with no visible GPU doesn't fail; it quietly runs
+# A Vulkan or CUDA build of llama.cpp with no visible GPU doesn't fail; it quietly runs
 # on the CPU. This check runs before every service start (ExecStartPre) and
 # after every `update`, and never blocks the service: it only reports.
 #
@@ -40,15 +40,32 @@ if [[ "$BACKEND" == "cpu" ]]; then
 fi
 
 # What llama.cpp itself sees is the only check that matters.
-DEVICES="$("$BIN/llama-server" --list-devices 2>/dev/null | grep -iE 'vulkan[0-9]' || true)"
-NODES="$(compgen -G "/dev/dri/renderD*" | xargs echo)"
+if [[ "$BACKEND" == "cuda" ]]; then
+  DEVICES="$("$BIN/llama-server" --list-devices 2>/dev/null | grep -E 'CUDA[0-9]' || true)"
+  NODES="$(compgen -G "/dev/nvidia[0-9]*" | xargs echo)"
+  HOST_VER="$(grep -oP '\d{3,}\.\d+(\.\d+)?' /proc/driver/nvidia/version 2>/dev/null | head -1 || true)"
+  LIB_VER="$(dpkg-query -W -f='${Version}' libcuda1 2>/dev/null || true)"
+else
+  DEVICES="$("$BIN/llama-server" --list-devices 2>/dev/null | grep -iE 'vulkan[0-9]' || true)"
+  NODES="$(compgen -G "/dev/dri/renderD*" | xargs echo)"
+fi
 
 if [[ -n "$DEVICES" ]]; then
   STATE=ok
   MSG="GPU OK: $(echo "$DEVICES" | head -1 | sed 's/^[[:space:]]*//')"
 else
   STATE=missing
-  if [[ -z "$NODES" ]]; then
+  if [[ "$BACKEND" == "cuda" ]]; then
+    if [[ -z "$NODES" ]]; then
+      MSG="GPU MISSING: no /dev/nvidia0 in the container - check the LXC device passthrough (/dev/nvidia0, nvidiactl, nvidia-uvm) and that the host driver is loaded. Running on CPU."
+    elif [[ -z "$HOST_VER" ]]; then
+      MSG="GPU MISSING: $NODES present but no host driver version in /proc/driver/nvidia/version. Running on CPU."
+    elif [[ "$LIB_VER" != "$HOST_VER" && "$LIB_VER" != "$HOST_VER"-* ]]; then
+      MSG="GPU MISSING: host driver $HOST_VER but container libcuda ${LIB_VER:-not installed} - run: llama-cpp-build --sync-nvidia. Running on CPU."
+    else
+      MSG="GPU MISSING: $NODES present and libcuda $LIB_VER matches the host, but CUDA sees no device - check /dev/nvidia-uvm and device permissions. Running on CPU."
+    fi
+  elif [[ -z "$NODES" ]]; then
     MSG="GPU MISSING: no /dev/dri/renderD* in the container - check the LXC device passthrough (dev0: /dev/dri/renderD128,gid=...) after host changes. Running on CPU."
   else
     MSG="GPU MISSING: $NODES present but Vulkan sees no device - check the render group/permissions and mesa-vulkan-drivers. Running on CPU."

@@ -8,10 +8,16 @@
 #   llama-cpp-build                 build the tracked ref if it moved, then swap in
 #   llama-cpp-build --check         exit 0 if an update is available, 1 if not
 #   llama-cpp-build --force         rebuild even if already on the target commit
-#   llama-cpp-build --backend vulkan|cpu   switch backend (remembered)
+#   llama-cpp-build --backend cuda|vulkan|cpu   switch backend (remembered)
 #   llama-cpp-build --track release|master|<tag-or-commit>   switch ref (remembered)
 #   llama-cpp-build --rollback      put the previous build back
 #   llama-cpp-build --status        show what is installed
+#   llama-cpp-build --sync-nvidia   match the container's NVIDIA libraries to the host driver
+#
+# CUDA: the NVIDIA userspace libraries must be the host driver's exact version
+# (the install engine sets that up; --sync-nvidia keeps it right after host
+# driver upgrades). The CUDA toolkit is the newest one the host driver supports.
+# LLAMA_CUDA_ARCH overrides the GPU architecture (default: native = the GPU present).
 #
 # Exit codes: 0 built/updated (or --check: update available), 1 error
 #             (or --check: up to date), 3 nothing to do.
@@ -42,16 +48,17 @@ while (($#)); do
   --check) MODE=check ;;
   --status) MODE=status ;;
   --rollback) MODE=rollback ;;
+  --sync-nvidia) MODE=sync-nvidia ;;
   --force) FORCE=1 ;;
   --backend) BACKEND="${2:?}"; shift ;;
   --track) TRACK="${2:?}"; shift ;;
   --jobs) JOBS="${2:?}"; shift ;;
-  -h | --help) sed -n '2,19p' "$0"; exit 0 ;;
+  -h | --help) sed -n '2,25p' "$0"; exit 0 ;;
   *) die "unknown option: $1" ;;
   esac
   shift
 done
-[[ "$BACKEND" =~ ^(cpu|vulkan)$ ]] || die "backend must be cpu or vulkan (got '$BACKEND')"
+[[ "$BACKEND" =~ ^(cpu|vulkan|cuda)$ ]] || die "backend must be cpu, vulkan or cuda (got '$BACKEND')"
 
 have_systemd() { command -v systemctl >/dev/null 2>&1 && systemctl cat "$SERVICE" >/dev/null 2>&1; }
 
@@ -62,6 +69,10 @@ if [[ "$MODE" == status ]]; then
   echo "ref     : $(cat "$DATA/.ref" 2>/dev/null || echo -)"
   echo "commit  : $(cat "$DATA/.commit" 2>/dev/null || echo -)"
   echo "built   : $(cat "$DATA/.built" 2>/dev/null || echo -)"
+  if [[ "$BACKEND" == cuda ]]; then
+    echo "nvidia  : host $(grep -oP '\d{3,}\.\d+(\.\d+)?' /proc/driver/nvidia/version 2>/dev/null | head -1 || echo -)," \
+      "container $(dpkg-query -W -f='${Version}' libcuda1 2>/dev/null || echo -), toolkit $(cat "$DATA/.cuda" 2>/dev/null || echo -)"
+  fi
   [[ -x "$BIN/llama-server" ]] && "$BIN/llama-server" --version 2>&1 | tail -n 2
   command -v llama-gpu-check >/dev/null && echo "gpu     : $(llama-gpu-check --quiet >/dev/null 2>&1; cat "$DATA/.gpu_status" 2>/dev/null || echo unknown)"
   [[ -d "$BIN.old" ]] && echo "rollback: available ($(cat "$BIN.old/.commit" 2>/dev/null || echo unknown))"
@@ -79,6 +90,89 @@ if [[ "$MODE" == rollback ]]; then
   exit 0
 fi
 
+# ── NVIDIA: userspace libraries matched to the host driver ────────────────────
+# libcuda talks to the host's kernel module directly, so it must be the host's
+# exact version. The install engine pins it once; after a host driver upgrade
+# the container keeps the old libraries and CUDA stops initialising. This
+# re-pins and reinstalls them from NVIDIA's CUDA repo (set up by the engine).
+NVIDIA_PKGS=(libcuda1 libnvcuvid1 libnvidia-encode1 libnvidia-ml1)
+NVIDIA_PIN=/etc/apt/preferences.d/nvidia-cuda-pin
+host_nvidia_version() { grep -oP '\d{3,}\.\d+(\.\d+)?' /proc/driver/nvidia/version 2>/dev/null | head -1; }
+
+sync_nvidia() {
+  local host have avail
+  host="$(host_nvidia_version)"
+  [[ -n "$host" ]] || die "no NVIDIA driver visible (/proc/driver/nvidia/version) - install it on the host and pass /dev/nvidia* through"
+  have="$(dpkg-query -W -f='${Version}' libcuda1 2>/dev/null || true)"
+  if [[ "$have" == "$host" || "$have" == "$host"-* ]]; then
+    log "NVIDIA userspace $have matches the host driver"
+    return 0
+  fi
+  log "Host driver is $host, container libraries are ${have:-missing} - matching them"
+  DEBIAN_FRONTEND=noninteractive apt-get update -qq
+  avail="$(apt-cache madison libcuda1 2>/dev/null | awk '{print $3}' | grep -E "^${host//./\\.}(-|$)" | head -1 || true)"
+  if [[ -z "$avail" ]]; then
+    warn "NVIDIA's repo has no libcuda1 $host yet; CUDA may fail until it does (or install a host driver the repo carries)"
+    return 0
+  fi
+  # The engine's pin file holds the version stanza; move it to the new version.
+  if [[ -f "$NVIDIA_PIN" ]] && grep -q '^Pin: version ' "$NVIDIA_PIN"; then
+    sed -i "s/^Pin: version .*/Pin: version ${avail}/" "$NVIDIA_PIN"
+  fi
+  local p args=()
+  for p in "${NVIDIA_PKGS[@]}"; do args+=("$p=$avail"); done
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --allow-downgrades --no-install-recommends \
+    -o Dpkg::Options::=--force-confold "${args[@]}" >/dev/null ||
+    die "could not install NVIDIA userspace $avail"
+  log "NVIDIA userspace $avail installed"
+}
+
+# Highest CUDA version the host driver supports, e.g. 12.8 (asks libcuda itself).
+driver_cuda_version() {
+  local c=/tmp/.cuda-ver.$$
+  cat >"$c.c" <<'CEOF'
+#include <dlfcn.h>
+#include <stdio.h>
+int main(void) {
+  void *h = dlopen("libcuda.so.1", RTLD_NOW);
+  if (!h) return 1;
+  int (*get)(int *) = (int (*)(int *))dlsym(h, "cuDriverGetVersion");
+  int v = 0;
+  if (!get || get(&v) || v <= 0) return 1;
+  printf("%d.%d\n", v / 1000, (v % 1000) / 10);
+  return 0;
+}
+CEOF
+  local rc=1
+  if gcc -o "$c" "$c.c" -ldl 2>/dev/null && "$c"; then rc=0; fi
+  rm -f "$c" "$c.c"
+  return $rc
+}
+
+# The parts of the CUDA toolkit llama.cpp needs, at the newest version the
+# driver supports (a newer toolkit builds binaries the driver refuses to run).
+ensure_cuda_toolkit() {
+  local max want v
+  max="$(driver_cuda_version)" || die "libcuda.so.1 not usable - run: llama-cpp-build --sync-nvidia"
+  DEBIAN_FRONTEND=noninteractive apt-get update -qq
+  for v in $(apt-cache pkgnames cuda-nvcc- 2>/dev/null | grep -oE '^cuda-nvcc-[0-9]+-[0-9]+$' | sed 's/^cuda-nvcc-//; s/-/./' | sort -V); do
+    [[ "$(printf '%s\n%s\n' "$v" "$max" | sort -V | tail -1)" == "$max" ]] && want="$v"
+  done
+  [[ -n "${want:-}" ]] || die "no CUDA toolkit <= $max in the configured repos (is NVIDIA's CUDA repo set up?)"
+  local d="${want/./-}" pkgs=() p
+  for p in "cuda-nvcc-$d" "cuda-cudart-dev-$d" "libcublas-dev-$d"; do dpkg -s "$p" >/dev/null 2>&1 || pkgs+=("$p"); done
+  if ((${#pkgs[@]})); then
+    log "Installing CUDA $want toolkit parts (driver supports up to $max): ${pkgs[*]}"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${pkgs[@]}" >/dev/null
+  fi
+  CUDA_HOME="/usr/local/cuda-$want"
+  [[ -x "$CUDA_HOME/bin/nvcc" ]] || die "nvcc not found in $CUDA_HOME"
+  # The binaries link libcublas from the toolkit; make sure the loader finds it.
+  echo "$CUDA_HOME/targets/x86_64-linux/lib" >/etc/ld.so.conf.d/llama-cuda.conf
+  ldconfig
+  echo "$want" >"$DATA/.cuda"
+}
+
 # ── dependencies (also covers a backend switch after install) ─────────────────
 ensure_deps() {
   local pkgs=(build-essential cmake git ccache pkg-config libssl-dev ca-certificates curl)
@@ -90,7 +184,16 @@ ensure_deps() {
     DEBIAN_FRONTEND=noninteractive apt-get update -qq
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}" >/dev/null
   fi
+  if [[ "$BACKEND" == cuda ]]; then
+    sync_nvidia
+    ensure_cuda_toolkit
+  fi
 }
+
+if [[ "$MODE" == sync-nvidia ]]; then
+  sync_nvidia
+  exit 0
+fi
 
 # ── source checkout and target resolution ─────────────────────────────────────
 sync_source() {
@@ -154,6 +257,10 @@ CMAKE_ARGS=(
   -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 )
 [[ "$BACKEND" == vulkan ]] && CMAKE_ARGS+=(-DGGML_VULKAN=ON)
+# native = kernels only for the GPU in this container (much faster to build);
+# set LLAMA_CUDA_ARCH (e.g. 75 for Turing) to build without the GPU visible.
+[[ "$BACKEND" == cuda ]] && CMAKE_ARGS+=(-DGGML_CUDA=ON "-DCMAKE_CUDA_ARCHITECTURES=${LLAMA_CUDA_ARCH:-native}"
+  "-DCMAKE_CUDA_COMPILER=$CUDA_HOME/bin/nvcc")
 
 export CCACHE_DIR="$DATA/ccache"
 cmake -S "$SRC" -B "$BUILD_DIR" "${CMAKE_ARGS[@]}" >"$DATA/last-build.log" 2>&1 ||
@@ -200,7 +307,7 @@ if have_systemd && ((WAS_ACTIVE)); then
 fi
 
 log "Installed ${TARGET_REF} (${TARGET_COMMIT:0:9}, ${BACKEND})"
-if [[ "$BACKEND" == vulkan ]]; then
-  command -v llama-gpu-check >/dev/null && { llama-gpu-check || warn "Vulkan build, but the GPU is not visible - llama.cpp will run on the CPU"; }
+if [[ "$BACKEND" != cpu ]]; then
+  command -v llama-gpu-check >/dev/null && { llama-gpu-check || warn "${BACKEND} build, but the GPU is not visible - llama.cpp will run on the CPU"; }
 fi
 exit 0

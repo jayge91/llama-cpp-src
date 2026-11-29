@@ -27,9 +27,10 @@ var_unprivileged="${var_unprivileged:-1}"
 if command -v pveversion >/dev/null 2>&1 && [[ -t 0 ]]; then
   if [[ -z "${var_backend:-}" ]]; then
     var_backend=$(whiptail --backtitle "Proxmox VE Helper Scripts" --title "LLAMA.CPP BACKEND" --default-item "auto" \
-      --menu "Backend to compile in (the CPU backend is always included):" 12 72 3 \
-      "auto" "Vulkan if a GPU is passed through, else CPU" \
-      "vulkan" "Vulkan (Intel iGPU via Mesa ANV, AMD, NVIDIA)" \
+      --menu "Backend to compile in (the CPU backend is always included):" 13 72 4 \
+      "auto" "CUDA for NVIDIA, Vulkan for other GPUs, else CPU" \
+      "cuda" "CUDA (NVIDIA; host needs the NVIDIA driver)" \
+      "vulkan" "Vulkan (Intel iGPU via Mesa ANV, AMD)" \
       "cpu" "CPU only" 3>&1 1>&2 2>&3) || exit_script
   fi
   if [[ -z "${var_track:-}" ]]; then
@@ -92,6 +93,17 @@ function update_script() {
     systemctl daemon-reload
   fi
   msg_ok "Build tools ready"
+
+  # A host driver upgrade leaves the container's NVIDIA libraries behind, and CUDA
+  # stops working even when llama.cpp itself is up to date - so match them first.
+  if [[ "$(cat /opt/llama-cpp_data/.backend 2>/dev/null)" == "cuda" && -z "${LLAMA_BACKEND:-}" || "${LLAMA_BACKEND:-}" == "cuda" ]]; then
+    msg_info "Matching NVIDIA libraries to the host driver"
+    if $STD llama-cpp-build --sync-nvidia; then
+      msg_ok "NVIDIA libraries match the host driver"
+    else
+      msg_warn "Could not match the NVIDIA libraries to the host driver - see: llama-cpp-build --sync-nvidia"
+    fi
+  fi
 
   # LLAMA_TRACK / LLAMA_BACKEND / LLAMA_FORCE=1 override the recorded choice for this run,
   # e.g.  LLAMA_TRACK=master update

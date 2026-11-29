@@ -22,16 +22,18 @@ var_track="${var_track:-release}"
 var_backend="${var_backend:-auto}"
 
 if [[ "$var_backend" == "auto" ]]; then
-  if compgen -G "/dev/dri/renderD*" >/dev/null || [[ -e /dev/kfd || -e /dev/nvidia0 ]]; then
+  if [[ -e /dev/nvidia0 ]]; then
+    var_backend="cuda"
+  elif compgen -G "/dev/dri/renderD*" >/dev/null || [[ -e /dev/kfd ]]; then
     var_backend="vulkan"
   else
     var_backend="cpu"
   fi
 fi
 case "$var_backend" in
-cpu | vulkan) ;;
+cpu | vulkan | cuda) ;;
 *)
-  msg_error "Unknown var_backend '${var_backend}' (expected auto, cpu or vulkan)"
+  msg_error "Unknown var_backend '${var_backend}' (expected auto, cpu, vulkan or cuda)"
   exit 1
   ;;
 esac
@@ -40,7 +42,14 @@ msg_info "Installing Dependencies"
 $STD apt install -y curl ca-certificates git build-essential cmake ccache pkg-config libssl-dev libgomp1
 msg_ok "Installed Dependencies"
 
+# NVIDIA: the engine installs libcuda etc. at the host driver's exact version
+# (INSTALL_NVIDIA_DRIVERS=yes skips its prompt; a CUDA build needs them).
+[[ "$var_backend" == "cuda" ]] && export INSTALL_NVIDIA_DRIVERS="${INSTALL_NVIDIA_DRIVERS:-yes}"
 setup_hwaccel
+if [[ "$var_backend" == "cuda" ]] && ! ldconfig -p 2>/dev/null | grep -q 'libcuda\.so\.1'; then
+  msg_warn "No NVIDIA libraries in the container (is the driver installed on the host? see tools/llama-nvidia-host.sh) - building for the CPU instead"
+  var_backend="cpu"
+fi
 
 msg_info "Fetching build tools from ${COMMUNITY_SCRIPTS_URL}"
 curl -fsSL "${COMMUNITY_SCRIPTS_URL}/tools/llama-cpp-build.sh" -o /usr/local/bin/llama-cpp-build
@@ -56,7 +65,7 @@ echo "$var_backend" >/opt/llama-cpp_data/.backend
 echo "$var_track" >/opt/llama-cpp_data/.track
 msg_ok "Fetched build tools"
 
-msg_info "Building llama.cpp from source (${var_track}, ${var_backend}) - 10-25 min on a small CPU"
+msg_info "Building llama.cpp from source (${var_track}, ${var_backend}) - 10-25 min on a small CPU, longer with CUDA"
 $STD /usr/local/bin/llama-cpp-build --backend "$var_backend" --track "$var_track"
 msg_ok "Built llama.cpp ($(cut -c1-9 /opt/llama-cpp_data/.commit), $(cat /opt/llama-cpp_data/.ref))"
 
@@ -143,7 +152,7 @@ else
   echo "#LLAMA_API_KEY=" >>/opt/llama-cpp.env
 fi
 chmod 600 /opt/llama-cpp.env
-if [[ "$var_backend" == "vulkan" ]]; then
+if [[ "$var_backend" != "cpu" ]]; then
   GPU_MSG="$(/usr/local/bin/llama-gpu-check 2>&1)" || msg_warn "$GPU_MSG"
 fi
 msg_ok "Configured llama.cpp"
