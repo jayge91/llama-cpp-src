@@ -160,7 +160,8 @@ ensure_cuda_toolkit() {
   done
   [[ -n "${want:-}" ]] || die "no CUDA toolkit <= $max in the configured repos (is NVIDIA's CUDA repo set up?)"
   local d="${want/./-}" pkgs=() p
-  for p in "cuda-nvcc-$d" "cuda-cudart-dev-$d" "libcublas-dev-$d"; do dpkg -s "$p" >/dev/null 2>&1 || pkgs+=("$p"); done
+  # nvml-dev: ggml-cuda includes nvml.h (GPU memory/power queries).
+  for p in "cuda-nvcc-$d" "cuda-cudart-dev-$d" "libcublas-dev-$d" "cuda-nvml-dev-$d"; do dpkg -s "$p" >/dev/null 2>&1 || pkgs+=("$p"); done
   if ((${#pkgs[@]})); then
     log "Installing CUDA $want toolkit parts (driver supports up to $max): ${pkgs[*]}"
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${pkgs[@]}" >/dev/null
