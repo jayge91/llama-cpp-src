@@ -117,15 +117,26 @@ parse() {
 
 # ── header data ──────────────────────────────────────────────────────────────
 envval() { sed -n "s/^$1=//p" "$ENV_FILE" 2>/dev/null | tail -1; }
-MODEL="$(envval LLAMA_ARG_HF_REPO)"; [[ -z "$MODEL" ]] && MODEL="$(basename "$(envval LLAMA_ARG_MODEL)" 2>/dev/null)"
-BUILD="$(cat "$BIN/.ref" 2>/dev/null || echo ?) ($(cat "$BIN/.backend" 2>/dev/null || echo ?)$([[ "$(envval LLAMA_ARG_DEVICE)" == none ]] && echo ', serving on CPU'))"
-CFG=""
-for kv in threads:LLAMA_ARG_THREADS batch:LLAMA_ARG_UBATCH ctx:LLAMA_ARG_CTX_SIZE; do
-  v="$(envval "${kv#*:}")"; [[ -n "$v" ]] && CFG+="${CFG:+  }${kv%%:*} $v"
-done
-[[ -z "$CFG" ]] && CFG="defaults"
+# Re-read whenever the env file or build changes (model switch, update), so the
+# header never shows a model that is no longer loaded.
+HEADER_SIG=""
+load_header() {
+  local sig
+  sig="$(stat -c '%Y %s' "$ENV_FILE" "$BIN/.ref" "$BIN/.backend" 2>/dev/null | tr '\n' ' ')"
+  [[ "$sig" == "$HEADER_SIG" ]] && return
+  HEADER_SIG="$sig"
+  MODEL="$(envval LLAMA_ARG_HF_REPO)"; [[ -z "$MODEL" ]] && MODEL="$(basename "$(envval LLAMA_ARG_MODEL)" 2>/dev/null)"
+  BUILD="$(cat "$BIN/.ref" 2>/dev/null || echo ?) ($(cat "$BIN/.backend" 2>/dev/null || echo ?)$([[ "$(envval LLAMA_ARG_DEVICE)" == none ]] && echo ', serving on CPU'))"
+  CFG=""
+  local kv v
+  for kv in threads:LLAMA_ARG_THREADS batch:LLAMA_ARG_UBATCH ctx:LLAMA_ARG_CTX_SIZE; do
+    v="$(envval "${kv#*:}")"; [[ -n "$v" ]] && CFG+="${CFG:+  }${kv%%:*} $v"
+  done
+  [[ -z "$CFG" ]] && CFG="defaults"
+  NTHREADS="$(envval LLAMA_ARG_THREADS)"; [[ "$NTHREADS" =~ ^[1-9][0-9]*$ ]] || NTHREADS="$(nproc)"
+}
+load_header
 TICK="$(getconf CLK_TCK 2>/dev/null || echo 100)"
-NTHREADS="$(envval LLAMA_ARG_THREADS)"; [[ "$NTHREADS" =~ ^[1-9][0-9]*$ ]] || NTHREADS="$(nproc)"
 
 if [[ -t 1 ]]; then
   B=$'\e[1m' D=$'\e[2m' G=$'\e[32m' Y=$'\e[33m' R=$'\e[31m' C=$'\e[36m' N=$'\e[0m'
@@ -143,6 +154,7 @@ proc_update() {
     pid="$(systemctl show -p MainPID --value "$SERVICE" 2>/dev/null)"
   fi
   if [[ -n "$pid" && "$pid" != 0 && -r "/proc/$pid/stat" ]]; then
+    [[ "$pid" != "${LAST_PID:-}" ]] && LAST_CPU="" && LAST_PID="$pid"
     ticks="$(awk '{print $14 + $15}' "/proc/$pid/stat")"
     now="$(date +%s.%N)"
     if [[ -n "$LAST_CPU" ]]; then
@@ -242,6 +254,7 @@ fi
 
 tput smcup 2>/dev/null; tput civis 2>/dev/null
 while :; do
+  load_header
   proc_update
   frame="$(render)"
   printf '\e[H\e[2J%s' "$frame"
