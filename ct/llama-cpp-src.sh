@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# ── Where this repo is served from (raw URL of the branch root) ───────────────
+# Forgejo: https://<forgejo-host>/<user>/<repo>/raw/branch/main
+# GitHub : https://raw.githubusercontent.com/<user>/<repo>/main
+# COMMUNITY_SCRIPTS_URL, when set, wins over this default.
+_CS_DEFAULT_URL="${_CS_DEFAULT_URL:-https://raw.githubusercontent.com/jayge91/llama-cpp-src/main}"
+_cs_boot="${COMMUNITY_SCRIPTS_CORE_DIR:-$(dirname "${BASH_SOURCE[0]}")/../../core}/core/build.func"
+source "$_cs_boot" 2>/dev/null || source <(curl -fsSL "${COMMUNITY_SCRIPTS_CORE_URL:-https://raw.githubusercontent.com/community-scripts/core/main}/core/build.func")
+# Copyright (c) 2021-2026 community-scripts ORG (framework) | llama-cpp-src: J. McGee
+# Based on community-scripts DevScripts llama-cpp (MickLesk), reworked to build from source.
+# License: MIT
+# Source: https://github.com/ggml-org/llama.cpp
+
+# Own slug on purpose: the upstream "llama-cpp" slug is deleted in the
+# community-scripts database, and its status guard would refuse install/update.
+APP="llama-cpp-src"
+var_tags="${var_tags:-ai;llm}"
+var_cpu="${var_cpu:-6}"
+var_ram="${var_ram:-8192}"
+var_disk="${var_disk:-30}"
+var_os="${var_os:-debian}"
+var_version="${var_version:-13}"
+var_gpu="${var_gpu:-yes}"
+var_unprivileged="${var_unprivileged:-1}"
+
+# Asked on the host because the installer runs under lxc-attach with no terminal.
+if command -v pveversion >/dev/null 2>&1 && [[ -t 0 ]]; then
+  if [[ -z "${var_backend:-}" ]]; then
+    var_backend=$(whiptail --backtitle "Proxmox VE Helper Scripts" --title "LLAMA.CPP BACKEND" --default-item "auto" \
+      --menu "Backend to compile in (the CPU backend is always included):" 12 72 3 \
+      "auto" "Vulkan if a GPU is passed through, else CPU" \
+      "vulkan" "Vulkan (Intel iGPU via Mesa ANV, AMD, NVIDIA)" \
+      "cpu" "CPU only" 3>&1 1>&2 2>&3) || exit_script
+  fi
+  if [[ -z "${var_track:-}" ]]; then
+    var_track=$(whiptail --backtitle "Proxmox VE Helper Scripts" --title "LLAMA.CPP SOURCE" --default-item "release" \
+      --menu "What should 'update' build?" 12 72 2 \
+      "release" "Latest stable vX.Y.Z tag" \
+      "master" "Tip of master (newest, may break)" 3>&1 1>&2 2>&3) || exit_script
+  fi
+fi
+
+export var_backend="${var_backend:-}"
+export var_track="${var_track:-}"
+export var_model_repo="${var_model_repo:-}"
+export var_ctx_size="${var_ctx_size:-}"
+export var_offload_layers="${var_offload_layers:-}"
+export var_api_key="${var_api_key:-}"
+export var_port="${var_port:-}"
+
+header_info "$APP"
+variables
+color
+catch_errors
+
+function update_script() {
+  header_info
+  check_container_storage
+  check_container_resources
+
+  if [[ ! -d /opt/llama-cpp || ! -d /opt/llama-cpp_data ]]; then
+    msg_error "No ${APP} Installation Found!"
+    exit
+  fi
+
+  # Refresh the helpers from this repo so fixes to the build logic ship with `update`.
+  msg_info "Refreshing build tools"
+  local t
+  for t in llama-cpp-build llama-benchmark llama-gpu-check; do
+    if curl -fsSL "${COMMUNITY_SCRIPTS_URL}/tools/${t}.sh" -o "/usr/local/bin/${t}.new"; then
+      chmod +x "/usr/local/bin/${t}.new" && mv -f "/usr/local/bin/${t}.new" "/usr/local/bin/${t}"
+    else
+      rm -f "/usr/local/bin/${t}.new"
+      msg_warn "Could not refresh ${t}; using the installed copy"
+    fi
+  done
+  # Older installs: hook the GPU check into the service start.
+  if ! grep -q llama-gpu-check /etc/systemd/system/llama-cpp.service 2>/dev/null; then
+    sed -i '/^ExecStart=/i ExecStartPre=-/usr/local/bin/llama-gpu-check --quiet' /etc/systemd/system/llama-cpp.service
+    systemctl daemon-reload
+  fi
+  msg_ok "Build tools ready"
+
+  # LLAMA_TRACK / LLAMA_BACKEND / LLAMA_FORCE=1 override the recorded choice for this run,
+  # e.g.  LLAMA_TRACK=master update
+  local args=()
+  [[ -n "${LLAMA_TRACK:-}" ]] && args+=(--track "$LLAMA_TRACK")
+  [[ -n "${LLAMA_BACKEND:-}" ]] && args+=(--backend "$LLAMA_BACKEND")
+  [[ "${LLAMA_FORCE:-0}" == "1" ]] && args+=(--force)
+
+  if [[ "${LLAMA_FORCE:-0}" != "1" ]] && ! llama-cpp-build --check "${args[@]}"; then
+    msg_ok "llama.cpp is already up to date ($(llama-cpp-build --status | awk '/^ref/{print $3}'))"
+    gpu_report
+    exit
+  fi
+
+  msg_info "Pulling and building llama.cpp from source (Patience)"
+  local rc=0
+  $STD llama-cpp-build "${args[@]}" || rc=$?
+  case "$rc" in
+  0) msg_ok "Built and installed $(cut -c1-9 /opt/llama-cpp_data/.commit) ($(cat /opt/llama-cpp_data/.ref), $(cat /opt/llama-cpp_data/.backend))" ;;
+  3) msg_ok "Nothing to build" ;;
+  *)
+    msg_error "Build failed - the previous build is still running. Log: /opt/llama-cpp_data/last-build.log"
+    exit 1
+    ;;
+  esac
+  gpu_report
+  msg_ok "Updated successfully!"
+  exit
+}
+
+# Runs after every update: a GPU that vanished after a host change shows up here.
+function gpu_report() {
+  local out rc=0
+  out="$(llama-gpu-check 2>&1)" || rc=$?
+  case "$rc" in
+  0) msg_ok "${out}" ;;
+  2) msg_warn "${out}" ;;
+  *) msg_warn "GPU check could not run: ${out}" ;;
+  esac
+}
+
+start
+build_container
+description
+
+msg_ok "Completed Successfully!\n"
+echo -e "${CREATING}${GN}${APP} setup has been successfully initialized!${CL}"
+echo -e "${INFO}${YW}Access it using the following URL:${CL}"
+echo -e "${GATEWAY}${BGN}http://${IP}:8080${CL}"
+echo -e "${INFO}${YW}Model/offload settings: /opt/llama-cpp.env | Benchmark: llama-benchmark${CL}"
