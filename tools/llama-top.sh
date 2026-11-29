@@ -125,7 +125,12 @@ load_header() {
   sig="$(stat -c '%Y %s' "$ENV_FILE" "$BIN/.ref" "$BIN/.backend" 2>/dev/null | tr '\n' ' ')"
   [[ "$sig" == "$HEADER_SIG" ]] && return
   HEADER_SIG="$sig"
+  local prev="${MODEL:-}"
   MODEL="$(envval LLAMA_ARG_HF_REPO)"; [[ -z "$MODEL" ]] && MODEL="$(basename "$(envval LLAMA_ARG_MODEL)" 2>/dev/null)"
+  # A different model: start the request list and averages over.
+  if [[ -n "$prev" && "$MODEL" != "$prev" ]]; then
+    : >"$STATE/requests" 2>/dev/null
+  fi
   BUILD="$(cat "$BIN/.ref" 2>/dev/null || echo ?) ($(cat "$BIN/.backend" 2>/dev/null || echo ?)$([[ "$(envval LLAMA_ARG_DEVICE)" == none ]] && echo ', serving on CPU'))"
   CFG=""
   local kv v
