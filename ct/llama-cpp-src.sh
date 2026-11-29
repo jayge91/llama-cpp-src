@@ -54,6 +54,8 @@ color
 catch_errors
 
 function update_script() {
+  # pct enter / lxc-attach shells can lack /usr/local/bin, where the build tools live.
+  export PATH="/usr/local/sbin:/usr/local/bin:${PATH}"
   header_info
   check_container_storage
   check_container_resources

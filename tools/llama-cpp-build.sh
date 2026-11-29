@@ -17,6 +17,8 @@
 #             (or --check: up to date), 3 nothing to do.
 # ==============================================================================
 set -Eeuo pipefail
+# pct enter / lxc-attach shells can lack /usr/local/bin (llama-gpu-check lives there).
+export PATH="/usr/local/sbin:/usr/local/bin:${PATH}"
 
 SRC="${LLAMA_SRC_DIR:-/opt/llama-cpp-src}"
 BIN="${LLAMA_BIN_DIR:-/opt/llama-cpp}"
