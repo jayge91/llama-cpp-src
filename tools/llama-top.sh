@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# llama-top — live view of llama-server: slots, per-request speed, cache hits.
+#
+#   llama-top              refresh every second (q to quit)
+#   llama-top -n 30        show the last 30 requests (default: fit the terminal)
+#   llama-top --once       print one snapshot and exit
+#
+# Reads llama-server's own journal lines (no /metrics or API key needed):
+#   new     prompt tokens actually processed this request
+#   cached  prompt tokens reused from the prompt cache (high = fast)
+#   hit     cached / (cached + new)
+# Totals are colored: green < 3 s, yellow < 10 s, red beyond.
+# ==============================================================================
+set -uo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:${PATH}"
+
+SERVICE="${LLAMA_SERVICE:-llama-cpp}"
+BIN="${LLAMA_BIN_DIR:-/opt/llama-cpp}"
+ENV_FILE="${LLAMA_ENV_FILE:-/opt/llama-cpp.env}"
+# Testing hook: any command that prints journal lines in `-o short-unix` form.
+LOG_CMD="${LLAMA_TOP_LOG_CMD:-journalctl -u $SERVICE -o short-unix -n 5000 --no-pager -f}"
+
+ROWS="" ONCE=0
+while (($#)); do
+  case "$1" in
+  -n) ROWS="${2:?}"; shift ;;
+  --once) ONCE=1 ;;
+  -h | --help) sed -n '2,14p' "$0"; exit 0 ;;
+  *) echo "unknown option: $1" >&2; exit 1 ;;
+  esac
+  shift
+done
+
+STATE="$(mktemp -d)"
+cleanup() {
+  [[ -n "${PARSER_PID:-}" ]] && kill "$PARSER_PID" 2>/dev/null
+  pkill -P $$ 2>/dev/null
+  rm -rf "$STATE"
+  ((ONCE)) || { tput cnorm 2>/dev/null; tput rmcup 2>/dev/null; }
+}
+trap cleanup EXIT
+trap 'exit 0' INT TERM HUP
+
+# ── parser: journal lines -> $STATE/{requests,slots,status,unauth} ───────────
+# Plain POSIX awk (Debian ships mawk): no gawk-only match() arrays.
+parse() {
+  awk -v D="$STATE" '
+  function num_after(s, key,   i, t) {
+    i = index(s, key); if (!i) return ""
+    t = substr(s, i + length(key)); sub(/^[ =:\/]+/, "", t)
+    if (match(t, /^-?[0-9.]+/)) return substr(t, RSTART, RLENGTH)
+    return ""
+  }
+  function tps(s,   t) { t = s; sub(/ tokens per second.*/, "", t); sub(/.*, +/, "", t); return t }
+  function slot_of(s) { return num_after(s, ": id") }
+  function write_slots(   f, i) {
+    f = D "/slots.tmp"
+    for (i = 0; i < nslots; i++) print i "\t" (st[i] == "" ? "idle" : st[i]) "\t" pr[i] "\t" since[i] > f
+    close(f); system("mv -f \"" f "\" \"" D "/slots\"")
+  }
+  function write_status(s,   f) { f = D "/status"; print s > f; close(f) }
+  BEGIN { nslots = 4; unauth = 0 }
+  {
+    ts = $1; line = $0
+    if (index(line, "load_model: loading model")) { write_status("loading"); next }
+    if (index(line, "n_slots =")) { n = num_after(line, "n_slots ="); if (n != "") nslots = n + 0 }
+    if (index(line, "model loaded") || index(line, "listening on")) { write_status("ready"); write_slots(); next }
+    if (index(line, "unauthorized")) {
+      unauth++; f = D "/unauth"; print unauth "\t" ts > f; close(f); next
+    }
+    if (index(line, "processing task")) {
+      id = slot_of(line); st[id] = "prompt"; pr[id] = 0; since[id] = ts; write_slots(); next
+    }
+    if (index(line, "prompt processing, n_tokens")) {
+      id = slot_of(line); st[id] = "prompt"; pr[id] = num_after(line, "progress ="); write_slots(); next
+    }
+    if (index(line, "prompt eval time =")) {
+      id = slot_of(line); task = num_after(line, "| task")
+      pms[task] = num_after(line, "prompt eval time ="); pn[task] = num_after(line, "ms /"); ptps[task] = tps(line)
+      next
+    }
+    if (index(line, " eval time =") && !index(line, "prompt eval")) {
+      task = num_after(line, "| task")
+      gms[task] = num_after(line, "eval time ="); gn[task] = num_after(line, "ms /"); gtps[task] = tps(line)
+      next
+    }
+    if (index(line, "total time =")) { task = num_after(line, "| task"); tms[task] = num_after(line, "total time ="); next }
+    if (index(line, "stop processing: n_tokens")) {
+      id = slot_of(line); task = num_after(line, "| task"); rel = num_after(line, "stop processing: n_tokens")
+      if (task in pn) {
+        cached = rel - pn[task] - gn[task] + 1; if (cached < 0) cached = 0
+        f = D "/requests"
+        printf "%s\t%s\t%s\t%d\t%d\t%.0f\t%.1f\t%d\t%.1f\t%.0f\n", ts, task, id, pn[task], cached, pms[task], ptps[task], gn[task], gtps[task], tms[task] >> f
+        close(f)
+        delete pn[task]; delete gn[task]; delete pms[task]; delete gms[task]; delete ptps[task]; delete gtps[task]; delete tms[task]
+      }
+      st[id] = "idle"; pr[id] = ""; since[id] = ""; write_slots(); next
+    }
+    # Prompt done, generation running: the next timing line arrives at the end.
+    if (index(line, "prompt done") || index(line, "n_decoded")) { id = slot_of(line); if (id != "") { st[id] = "reply"; write_slots() } }
+  }'
+}
+
+# ── header data ──────────────────────────────────────────────────────────────
+envval() { sed -n "s/^$1=//p" "$ENV_FILE" 2>/dev/null | tail -1; }
+MODEL="$(envval LLAMA_ARG_HF_REPO)"; [[ -z "$MODEL" ]] && MODEL="$(basename "$(envval LLAMA_ARG_MODEL)" 2>/dev/null)"
+BUILD="$(cat "$BIN/.ref" 2>/dev/null || echo ?) ($(cat "$BIN/.backend" 2>/dev/null || echo ?)$([[ "$(envval LLAMA_ARG_DEVICE)" == none ]] && echo ', serving on CPU'))"
+CFG="threads $(envval LLAMA_ARG_THREADS || true)  batch $(envval LLAMA_ARG_UBATCH || true)  ctx $(envval LLAMA_ARG_CTX_SIZE || true)"
+TICK="$(getconf CLK_TCK 2>/dev/null || echo 100)"
+NTHREADS="$(envval LLAMA_ARG_THREADS)"; [[ "$NTHREADS" =~ ^[1-9][0-9]*$ ]] || NTHREADS="$(nproc)"
+MEMTOTAL_KB="$(awk '/^MemTotal:/{print $2}' /proc/meminfo)"
+
+if [[ -t 1 ]]; then
+  B=$'\e[1m' D=$'\e[2m' G=$'\e[32m' Y=$'\e[33m' R=$'\e[31m' C=$'\e[36m' N=$'\e[0m'
+else
+  B="" D="" G="" Y="" R="" C="" N=""
+fi
+
+LAST_CPU="" LAST_T="" PROC=""
+# Runs in the main shell (not $(...)) so the CPU delta state survives between frames.
+proc_update() {
+  local pid cpu="" rss="" now ticks
+  pid="$(systemctl show -p MainPID --value "$SERVICE" 2>/dev/null)"
+  if [[ -n "$pid" && "$pid" != 0 && -r "/proc/$pid/stat" ]]; then
+    ticks="$(awk '{print $14 + $15}' "/proc/$pid/stat")"
+    now="$(date +%s.%N)"
+    if [[ -n "$LAST_CPU" ]]; then
+      # Share of the threads llama.cpp was given: 1 of 4 busy = 25%. Capped at 100,
+      # since the HTTP and housekeeping threads can push it slightly past.
+      cpu="$(awk -v a="$LAST_CPU" -v b="$ticks" -v t0="$LAST_T" -v t1="$now" -v hz="$TICK" -v n="$NTHREADS" \
+        'BEGIN { d = t1 - t0; if (d <= 0) d = 1; p = (b - a) / hz / d / n * 100; if (p > 100) p = 100; printf "%.0f", p }')"
+    fi
+    LAST_CPU="$ticks" LAST_T="$now"
+    rss="$(awk '/^VmRSS:/{printf "%.1f", $2/1048576}' "/proc/$pid/status")"
+    PROC="$(printf 'CPU %s%% of %s threads  RSS %s / %.1f GiB  pid %s' "${cpu:-…}" "$NTHREADS" "$rss" "$(awk -v k="$MEMTOTAL_KB" 'BEGIN{print k/1048576}')" "$pid")"
+  else
+    PROC="${R}service not running${N}"
+  fi
+}
+
+color_total() { # ms
+  awk -v ms="$1" -v g="$G" -v y="$Y" -v r="$R" -v n="$N" \
+    'BEGIN { s = ms / 1000; c = (s < 3) ? g : (s < 10) ? y : r; printf "%s%6.1f s%s", c, s, n }'
+}
+
+render() {
+  local cols lines rows status unauth="" now
+  cols="$(tput cols 2>/dev/null || echo 100)"; lines="$(tput lines 2>/dev/null || echo 40)"
+  rows="${ROWS:-$((lines - 12))}"; ((rows < 3)) && rows=3
+  status="$(cat "$STATE/status" 2>/dev/null || echo '?')"
+  now="$(date +%H:%M:%S)"
+
+  printf '%sllama-top%s · %s · %s · %s\n' "$B" "$N" "${MODEL:-?}" "$BUILD" "$now"
+  printf '%s · %s · status %s\n' "$PROC" "$CFG" \
+    "$([[ "$status" == ready ]] && echo "${G}ready${N}" || echo "${Y}${status}${N}")"
+  if [[ -s "$STATE/unauth" ]]; then
+    IFS=$'\t' read -r unauth _ <"$STATE/unauth"
+    printf '%srejected requests (bad/missing API key): %s%s\n' "$Y" "$unauth" "$N"
+  fi
+  echo
+
+  printf '%sSLOTS%s ' "$B" "$N"
+  if [[ -s "$STATE/slots" ]]; then
+    while IFS=$'\t' read -r id st pr since; do
+      case "$st" in
+      prompt) printf ' %s%s ▶ prompt %3.0f%%%s ' "$C" "$id" "$(awk -v p="${pr:-0}" 'BEGIN{print p*100}')" "$N" ;;
+      reply) printf ' %s%s ▶ reply%s ' "$C" "$id" "$N" ;;
+      *) printf ' %s%s idle%s ' "$D" "$id" "$N" ;;
+      esac
+    done <"$STATE/slots"
+  else
+    printf ' %s(no activity yet)%s' "$D" "$N"
+  fi
+  printf '\n\n'
+
+  printf '%s%-9s %6s %6s %5s %8s %7s %5s %7s %9s%s\n' "$B" "time" "new" "cached" "hit" "prompt" "pp t/s" "out" "tg t/s" "total" "$N"
+  if [[ -s "$STATE/requests" ]]; then
+    tail -n "$rows" "$STATE/requests" | tac | while IFS=$'\t' read -r ts task id pn cached pms ptps gn gtps tms; do
+      printf '%-9s %6s %6s %4s%% %6.1f s %7s %5s %7s %s\n' \
+        "$(date -d "@${ts%.*}" +%H:%M:%S 2>/dev/null || echo ?)" "$pn" "$cached" \
+        "$(awk -v c="$cached" -v n="$pn" 'BEGIN{ t = c + n; printf "%.0f", t ? c / t * 100 : 0 }')" \
+        "$(awk -v ms="$pms" 'BEGIN{print ms/1000}')" "$ptps" "$gn" "$gtps" "$(color_total "$tms")"
+    done
+    echo
+    awk -F'\t' -v d="$D" -v n="$N" '
+      { c++; tg += $9; tt += $10; if ($5 > 0) { w++; wt += $10; wp += $7 } else cold++ }
+      END {
+        printf "%slast %d: reply %.1f t/s avg", d, c, tg / c
+        if (w) printf " · cached %d, avg %.1f s, prompt %.0f t/s", w, wt / w / 1000, wp / w
+        if (cold) printf " · uncached %d", cold
+        printf "%s\n", n
+      }' < <(tail -n 50 "$STATE/requests")
+  else
+    printf '%s(waiting for requests)%s\n' "$D" "$N"
+  fi
+  ((ONCE)) || printf '%sq quits%s' "$D" "$N"
+}
+
+# ── run ──────────────────────────────────────────────────────────────────────
+command -v journalctl >/dev/null || [[ -n "${LLAMA_TOP_LOG_CMD:-}" ]] || { echo "journalctl not found" >&2; exit 1; }
+( eval "$LOG_CMD" 2>/dev/null | parse ) &
+PARSER_PID=$!
+
+if ((ONCE)); then
+  # Give the parser a moment to read the backlog, then print one frame.
+  for _ in 1 2 3 4 5 6 7 8 9 10; do sleep 0.2; [[ -e "$STATE/requests" || -e "$STATE/slots" ]] && break; done
+  proc_update; sleep 0.5; proc_update
+  render
+  exit 0
+fi
+
+tput smcup 2>/dev/null; tput civis 2>/dev/null
+while :; do
+  proc_update
+  frame="$(render)"
+  printf '\e[H\e[2J%s' "$frame"
+  if read -rsn1 -t 1 key 2>/dev/null; then [[ "$key" == q || "$key" == Q ]] && break; fi
+done

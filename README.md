@@ -13,6 +13,7 @@ install/llama-cpp-src-install.sh    runs inside the new container
 tools/llama-cpp-build.sh            → /usr/local/bin/llama-cpp-build  (fetch, build, swap, rollback)
 tools/llama-benchmark.sh            → /usr/local/bin/llama-benchmark  (CPU vs GPU vs CPU+GPU)
 tools/llama-gpu-check.sh            → /usr/local/bin/llama-gpu-check  (warns when a GPU build lost its GPU)
+tools/llama-top.sh                  → /usr/local/bin/llama-top        (live per-request speed and cache hits)
 ```
 
 ## One-time setup
@@ -91,6 +92,30 @@ Each model is run in these configurations:
 The benchmark stops the service while it runs and starts it again afterwards. Results are
 saved to `/opt/llama-cpp_data/bench/`. Put the winning settings in `/opt/llama-cpp.env`
 (`LLAMA_ARG_N_GPU_LAYERS`, `LLAMA_ARG_N_CPU_MOE`), then `systemctl restart llama-cpp`.
+
+## Live view: llama-top
+
+```bash
+llama-top               # refreshes every second, q quits
+llama-top -n 30         # keep the last 30 requests on screen
+llama-top --once        # one snapshot, e.g. over SSH in a script
+```
+
+It reads llama-server's own log lines, so it needs no `/metrics` endpoint and no API key.
+
+- **Header:** model, build, CPU use as a share of `LLAMA_ARG_THREADS` (one of four threads
+  busy shows 25%), memory, and how many requests were rejected for a bad or missing API key.
+- **Slots:** each slot shows idle, or the prompt's progress while it's being processed.
+- **One row per request:**
+  - `new`: prompt tokens processed.
+  - `cached`: prompt tokens reused from the cache.
+  - `hit`: the share of the prompt that came from the cache.
+  - prompt time and t/s, reply tokens and t/s, and the total, colored green under 3 s,
+    yellow under 10 s and red beyond.
+- **Footer:** averages over the last 50 requests.
+
+If Home Assistant requests keep showing a low `hit`, its prompt is changing near the start
+on every request.
 
 ## Tuning for fast responses
 

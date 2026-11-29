@@ -68,7 +68,7 @@ function update_script() {
   # Refresh the helpers from this repo so fixes to the build logic ship with `update`.
   msg_info "Refreshing build tools"
   local t
-  for t in llama-cpp-build llama-benchmark llama-gpu-check; do
+  for t in llama-cpp-build llama-benchmark llama-gpu-check llama-top; do
     if curl -fsSL "${COMMUNITY_SCRIPTS_URL}/tools/${t}.sh" -o "/usr/local/bin/${t}.new"; then
       chmod +x "/usr/local/bin/${t}.new" && mv -f "/usr/local/bin/${t}.new" "/usr/local/bin/${t}"
     else
@@ -141,4 +141,4 @@ msg_ok "Completed Successfully!\n"
 echo -e "${CREATING}${GN}${APP} setup has been successfully initialized!${CL}"
 echo -e "${INFO}${YW}Access it using the following URL:${CL}"
 echo -e "${GATEWAY}${BGN}http://${IP}:8080${CL}"
-echo -e "${INFO}${YW}Model/offload settings: /opt/llama-cpp.env | Benchmark: llama-benchmark${CL}"
+echo -e "${INFO}${YW}Model/offload settings: /opt/llama-cpp.env | Benchmark: llama-benchmark | Live view: llama-top${CL}"

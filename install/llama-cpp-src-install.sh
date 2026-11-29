@@ -46,7 +46,8 @@ msg_info "Fetching build tools from ${COMMUNITY_SCRIPTS_URL}"
 curl -fsSL "${COMMUNITY_SCRIPTS_URL}/tools/llama-cpp-build.sh" -o /usr/local/bin/llama-cpp-build
 curl -fsSL "${COMMUNITY_SCRIPTS_URL}/tools/llama-benchmark.sh" -o /usr/local/bin/llama-benchmark
 curl -fsSL "${COMMUNITY_SCRIPTS_URL}/tools/llama-gpu-check.sh" -o /usr/local/bin/llama-gpu-check
-chmod +x /usr/local/bin/llama-cpp-build /usr/local/bin/llama-benchmark /usr/local/bin/llama-gpu-check
+curl -fsSL "${COMMUNITY_SCRIPTS_URL}/tools/llama-top.sh" -o /usr/local/bin/llama-top
+chmod +x /usr/local/bin/llama-cpp-build /usr/local/bin/llama-benchmark /usr/local/bin/llama-gpu-check /usr/local/bin/llama-top
 mkdir -p /opt/llama-cpp_data/models
 # pct enter / lxc-attach shells start without /usr/local/bin, where these tools live.
 grep -qs 'llama-cpp-src: PATH' /root/.bashrc ||
