@@ -44,8 +44,12 @@ trap 'exit 0' INT TERM HUP
 
 # ── parser: journal lines -> $STATE/{requests,slots,status,unauth} ───────────
 # Plain POSIX awk (Debian ships mawk): no gawk-only match() arrays.
+# mawk fills a large input buffer before processing a pipe, so with `journalctl -f`
+# it would sit on a short backlog forever; -W interactive makes it read line by line.
+AWK=(awk)
+awk -W version 2>&1 | grep -qi mawk && AWK=(awk -W interactive)
 parse() {
-  awk -v D="$STATE" '
+  "${AWK[@]}" -v D="$STATE" '
   function num_after(s, key,   i, t) {
     i = index(s, key); if (!i) return ""
     t = substr(s, i + length(key)); sub(/^[ =:\/]+/, "", t)
@@ -109,7 +113,6 @@ BUILD="$(cat "$BIN/.ref" 2>/dev/null || echo ?) ($(cat "$BIN/.backend" 2>/dev/nu
 CFG="threads $(envval LLAMA_ARG_THREADS || true)  batch $(envval LLAMA_ARG_UBATCH || true)  ctx $(envval LLAMA_ARG_CTX_SIZE || true)"
 TICK="$(getconf CLK_TCK 2>/dev/null || echo 100)"
 NTHREADS="$(envval LLAMA_ARG_THREADS)"; [[ "$NTHREADS" =~ ^[1-9][0-9]*$ ]] || NTHREADS="$(nproc)"
-MEMTOTAL_KB="$(awk '/^MemTotal:/{print $2}' /proc/meminfo)"
 
 if [[ -t 1 ]]; then
   B=$'\e[1m' D=$'\e[2m' G=$'\e[32m' Y=$'\e[33m' R=$'\e[31m' C=$'\e[36m' N=$'\e[0m'
@@ -132,8 +135,11 @@ proc_update() {
         'BEGIN { d = t1 - t0; if (d <= 0) d = 1; p = (b - a) / hz / d / n * 100; if (p > 100) p = 100; printf "%.0f", p }')"
     fi
     LAST_CPU="$ticks" LAST_T="$now"
-    rss="$(awk '/^VmRSS:/{printf "%.1f", $2/1048576}' "/proc/$pid/status")"
-    PROC="$(printf 'CPU %s%% of %s threads  RSS %s / %.1f GiB  pid %s' "${cpu:-…}" "$NTHREADS" "$rss" "$(awk -v k="$MEMTOTAL_KB" 'BEGIN{print k/1048576}')" "$pid")"
+    # Container RAM in use, as `free` reports it (lxcfs scopes /proc/meminfo to the
+    # container). The process RSS would also count the mmap'd model file and driver
+    # mappings, and can exceed the container limit.
+    rss="$(awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{printf "%.1f / %.1f", (t-a)/1048576, t/1048576}' /proc/meminfo)"
+    PROC="$(printf 'CPU %s%% of %s threads  RAM %s GiB  pid %s' "${cpu:-…}" "$NTHREADS" "$rss" "$pid")"
   else
     PROC="${R}service not running${N}"
   fi
