@@ -110,8 +110,13 @@ KERNEL=="nvidia", RUN+="/bin/bash -c '/usr/bin/nvidia-smi -L >/dev/null 2>&1; /b
 KERNEL=="nvidia_uvm", RUN+="/bin/bash -c '/usr/bin/nvidia-modprobe -c0 -u; /bin/chmod 666 /dev/nvidia-uvm*'"
 EOF
 modprobe nvidia && modprobe nvidia_uvm || die "the nvidia module would not load - see dmesg"
+# /dev/nvidia0 and nvidiactl only appear once something opens the GPU.
+nvidia-smi -L >/dev/null 2>&1 || true
 nvidia-modprobe -c0 -u 2>/dev/null || true
 chmod 666 /dev/nvidia* 2>/dev/null || true
+for n in /dev/nvidia0 /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools; do
+  [[ -e "$n" ]] || warn "$n is missing - containers won't see the GPU until it exists"
+done
 
 log "Device nodes: $(ls /dev/nvidia* 2>/dev/null | xargs echo)"
 nvidia-smi --query-gpu=name,driver_version,memory.total,display_active --format=csv
