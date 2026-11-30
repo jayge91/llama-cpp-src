@@ -13,6 +13,7 @@
 #   llama-cpp-build --rollback      put the previous build back
 #   llama-cpp-build --status        show what is installed
 #   llama-cpp-build --sync-nvidia   match the container's NVIDIA libraries to the host driver
+#   llama-cpp-build --verbose       show apt, git and the full compile (also LLAMA_VERBOSE=yes)
 #
 # CUDA: the NVIDIA userspace libraries must be the host driver's exact version
 # (the install engine sets that up; --sync-nvidia keeps it right after host
@@ -49,11 +50,12 @@ while (($#)); do
   --status) MODE=status ;;
   --rollback) MODE=rollback ;;
   --sync-nvidia) MODE=sync-nvidia ;;
+  --verbose) LLAMA_VERBOSE=yes ;;
   --force) FORCE=1 ;;
   --backend) BACKEND="${2:?}"; shift ;;
   --track) TRACK="${2:?}"; shift ;;
   --jobs) JOBS="${2:?}"; shift ;;
-  -h | --help) sed -n '2,25p' "$0"; exit 0 ;;
+  -h | --help) sed -n '2,26p' "$0"; exit 0 ;;
   *) die "unknown option: $1" ;;
   esac
   shift
@@ -61,6 +63,27 @@ done
 [[ "$BACKEND" =~ ^(cpu|vulkan|cuda)$ ]] || die "backend must be cpu, vulkan or cuda (got '$BACKEND')"
 
 have_systemd() { command -v systemctl >/dev/null 2>&1 && systemctl cat "$SERVICE" >/dev/null 2>&1; }
+
+# Verbose (--verbose, LLAMA_VERBOSE=yes, or the install engine's VERBOSE=yes):
+# show apt, git and the full compile live. The build log is written either way.
+LOG="$DATA/last-build.log"
+[[ "${LLAMA_VERBOSE:-${VERBOSE:-no}}" =~ ^(yes|1|true)$ ]] && VERB=1 || VERB=0
+apt_run() {
+  if ((VERB)); then
+    DEBIAN_FRONTEND=noninteractive apt-get "$@"
+  else
+    DEBIAN_FRONTEND=noninteractive apt-get -qq "$@" >/dev/null
+  fi
+}
+GITQ=(-q)
+((VERB)) && GITQ=()
+logged() { # run a build step into the log, and to the screen when verbose
+  if ((VERB)); then
+    "$@" 2>&1 | tee -a "$LOG"
+  else
+    "$@" >>"$LOG" 2>&1
+  fi
+}
 
 # ── status / rollback ─────────────────────────────────────────────────────────
 if [[ "$MODE" == status ]]; then
@@ -109,7 +132,7 @@ sync_nvidia() {
     return 0
   fi
   log "Host driver is $host, container libraries are ${have:-missing} - matching them"
-  DEBIAN_FRONTEND=noninteractive apt-get update -qq
+  apt_run update
   avail="$(apt-cache madison libcuda1 2>/dev/null | awk '{print $3}' | grep -E "^${host//./\\.}(-|$)" | head -1 || true)"
   if [[ -z "$avail" ]]; then
     warn "NVIDIA's repo has no libcuda1 $host yet; CUDA may fail until it does (or install a host driver the repo carries)"
@@ -121,8 +144,8 @@ sync_nvidia() {
   fi
   local p args=()
   for p in "${NVIDIA_PKGS[@]}"; do args+=("$p=$avail"); done
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --allow-downgrades --no-install-recommends \
-    -o Dpkg::Options::=--force-confold "${args[@]}" >/dev/null ||
+  apt_run install -y --allow-downgrades --no-install-recommends \
+    -o Dpkg::Options::=--force-confold "${args[@]}" ||
     die "could not install NVIDIA userspace $avail"
   log "NVIDIA userspace $avail installed"
 }
@@ -154,7 +177,7 @@ CEOF
 ensure_cuda_toolkit() {
   local max want v
   max="$(driver_cuda_version)" || die "libcuda.so.1 not usable - run: llama-cpp-build --sync-nvidia"
-  DEBIAN_FRONTEND=noninteractive apt-get update -qq
+  apt_run update
   for v in $(apt-cache pkgnames cuda-nvcc- 2>/dev/null | grep -oE '^cuda-nvcc-[0-9]+-[0-9]+$' | sed 's/^cuda-nvcc-//; s/-/./' | sort -V); do
     [[ "$(printf '%s\n%s\n' "$v" "$max" | sort -V | tail -1)" == "$max" ]] && want="$v"
   done
@@ -164,7 +187,7 @@ ensure_cuda_toolkit() {
   for p in "cuda-nvcc-$d" "cuda-cudart-dev-$d" "libcublas-dev-$d" "cuda-nvml-dev-$d"; do dpkg -s "$p" >/dev/null 2>&1 || pkgs+=("$p"); done
   if ((${#pkgs[@]})); then
     log "Installing CUDA $want toolkit parts (driver supports up to $max): ${pkgs[*]}"
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${pkgs[@]}" >/dev/null
+    apt_run install -y --no-install-recommends "${pkgs[@]}"
   fi
   CUDA_HOME="/usr/local/cuda-$want"
   [[ -x "$CUDA_HOME/bin/nvcc" ]] || die "nvcc not found in $CUDA_HOME"
@@ -182,8 +205,8 @@ ensure_deps() {
   for p in "${pkgs[@]}"; do dpkg -s "$p" >/dev/null 2>&1 || missing+=("$p"); done
   if ((${#missing[@]})); then
     log "Installing build dependencies: ${missing[*]}"
-    DEBIAN_FRONTEND=noninteractive apt-get update -qq
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}" >/dev/null
+    apt_run update
+    apt_run install -y "${missing[@]}"
   fi
   if [[ "$BACKEND" == cuda ]]; then
     sync_nvidia
@@ -200,9 +223,9 @@ fi
 sync_source() {
   if [[ ! -d "$SRC/.git" ]]; then
     log "Cloning $UPSTREAM"
-    git clone -q --filter=blob:none "$UPSTREAM" "$SRC"
+    git clone "${GITQ[@]}" --filter=blob:none "$UPSTREAM" "$SRC"
   fi
-  git -C "$SRC" fetch -q --tags --force --prune origin
+  git -C "$SRC" fetch "${GITQ[@]}" --tags --force --prune origin
 }
 
 resolve_target() {
@@ -264,10 +287,10 @@ CMAKE_ARGS=(
   "-DCMAKE_CUDA_COMPILER=$CUDA_HOME/bin/nvcc")
 
 export CCACHE_DIR="$DATA/ccache"
-cmake -S "$SRC" -B "$BUILD_DIR" "${CMAKE_ARGS[@]}" >"$DATA/last-build.log" 2>&1 ||
-  { tail -n 30 "$DATA/last-build.log"; die "cmake configure failed (full log: $DATA/last-build.log)"; }
-cmake --build "$BUILD_DIR" --config Release -j "$JOBS" --target "${TARGETS[@]}" >>"$DATA/last-build.log" 2>&1 ||
-  { tail -n 30 "$DATA/last-build.log"; die "build failed (full log: $DATA/last-build.log)"; }
+: >"$LOG"
+fail() { ((VERB)) || tail -n 30 "$LOG"; die "$1 (full log: $LOG)"; }
+logged cmake -S "$SRC" -B "$BUILD_DIR" "${CMAKE_ARGS[@]}" || fail "cmake configure failed"
+logged cmake --build "$BUILD_DIR" --config Release -j "$JOBS" --target "${TARGETS[@]}" || fail "build failed"
 
 # Smoke test before touching the running install.
 "$BUILD_DIR/bin/llama-server" --version >/dev/null 2>&1 || die "new llama-server does not run; install left unchanged"

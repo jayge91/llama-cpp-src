@@ -65,6 +65,8 @@ echo "$var_backend" >/opt/llama-cpp_data/.backend
 echo "$var_track" >/opt/llama-cpp_data/.track
 msg_ok "Fetched build tools"
 
+# Verbose install: llama-cpp-build shows apt, git and the full compile live.
+export LLAMA_VERBOSE="${VERBOSE:-no}"
 msg_info "Building llama.cpp from source (${var_track}, ${var_backend}) - 10-25 min on a small CPU, longer with CUDA"
 $STD /usr/local/bin/llama-cpp-build --backend "$var_backend" --track "$var_track"
 msg_ok "Built llama.cpp ($(cut -c1-9 /opt/llama-cpp_data/.commit), $(cat /opt/llama-cpp_data/.ref))"
