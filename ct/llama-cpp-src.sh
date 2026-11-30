@@ -145,7 +145,47 @@ function gpu_report() {
   esac
 }
 
+# App Defaults installs straight from the saved .vars file, which by design never
+# holds the container ID (unique per container) and may not hold a MAC or
+# storage the user expects. Confirm those three before anything is created.
+function confirm_app_defaults() {
+  [[ "${METHOD:-}" == "appdefaults" && -t 0 ]] && command -v whiptail >/dev/null 2>&1 || return 0
+  local bt="Proxmox VE Helper Scripts" id st mac storages=() s
+
+  while :; do
+    id=$(whiptail --backtitle "$bt" --title "CONTAINER ID" --inputbox \
+      "\nContainer ID (not part of App Defaults):" 10 58 "${CT_ID:-}" 3>&1 1>&2 2>&3) || exit_script
+    if [[ "$id" =~ ^[0-9]+$ ]] && { [[ "$id" == "${CT_ID:-}" ]] || validate_container_id "$id"; }; then break; fi
+    whiptail --backtitle "$bt" --msgbox "Container ID $id is invalid or already in use." 8 58
+  done
+
+  while read -r s; do [[ -n "$s" ]] && storages+=("$s" ""); done < <(pvesm status -content rootdir 2>/dev/null | awk 'NR>1 && $3=="active" {print $1}')
+  st="${var_container_storage:-${CONTAINER_STORAGE:-}}"
+  if ((${#storages[@]})); then
+    st=$(whiptail --backtitle "$bt" --title "CONTAINER STORAGE" --default-item "${st:-${storages[0]}}" --menu \
+      "\nStorage for the container disk:" 16 58 6 "${storages[@]}" 3>&1 1>&2 2>&3) || exit_script
+  fi
+
+  while :; do
+    mac=$(whiptail --backtitle "$bt" --title "MAC ADDRESS" --inputbox \
+      "\nMAC address (blank = random), e.g. to keep a replaced container's:" 10 64 "${var_mac:-}" 3>&1 1>&2 2>&3) || exit_script
+    if [[ -z "$mac" || "$mac" =~ ^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$ ]]; then break; fi
+    whiptail --backtitle "$bt" --msgbox "Not a MAC address: $mac" 8 58
+  done
+
+  whiptail --backtitle "$bt" --title "CONFIRM" --yesno \
+    "\nCreate with the saved App Defaults plus:\n\n  Container ID : ${id}\n  Storage      : ${st:-engine default}\n  MAC          : ${mac:-random}\n  IP / VLAN    : ${var_net:-dhcp} / ${var_vlan:-none}\n\nContinue?" 16 64 || exit_script
+
+  CT_ID="$id"
+  export var_ctid="$id"
+  if [[ -n "$st" ]]; then
+    export var_container_storage="$st" CONTAINER_STORAGE="$st"
+  fi
+  export var_mac="$mac" MAC="$mac"
+}
+
 start
+confirm_app_defaults
 build_container
 description
 
