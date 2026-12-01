@@ -129,6 +129,11 @@ sync_nvidia() {
   have="$(dpkg-query -W -f='${Version}' libcuda1 2>/dev/null || true)"
   if [[ "$have" == "$host" || "$have" == "$host"-* ]]; then
     log "NVIDIA userspace $have matches the host driver"
+    # nvidia-smi (VRAM/load in llama-top) came later; add it at the same pinned version.
+    if ! command -v nvidia-smi >/dev/null 2>&1; then
+      apt_run install -y --no-install-recommends -o Dpkg::Options::=--force-confold "nvidia-smi=$have" &&
+        log "nvidia-smi $have installed" || warn "could not install nvidia-smi $have (llama-top shows no VRAM)"
+    fi
     return 0
   fi
   log "Host driver is $host, container libraries are ${have:-missing} - matching them"
@@ -147,6 +152,9 @@ sync_nvidia() {
   apt_run install -y --allow-downgrades --no-install-recommends \
     -o Dpkg::Options::=--force-confold "${args[@]}" ||
     die "could not install NVIDIA userspace $avail"
+  # Optional: VRAM/load for llama-top. Same version as the libraries, or not at all.
+  apt_run install -y --allow-downgrades --no-install-recommends -o Dpkg::Options::=--force-confold "nvidia-smi=$avail" ||
+    warn "could not install nvidia-smi $avail (llama-top shows no VRAM)"
   log "NVIDIA userspace $avail installed"
 }
 

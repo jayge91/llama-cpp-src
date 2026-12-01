@@ -179,6 +179,39 @@ proc_update() {
   fi
 }
 
+# GPU line: NVIDIA via nvidia-smi, AMD via sysfs. Empty when there is no GPU to show.
+GPU=""
+gpu_update() {
+  local q name used total util temp pw pct c
+  if command -v nvidia-smi >/dev/null 2>&1 &&
+    q="$(timeout 2 nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw \
+      --format=csv,noheader,nounits 2>/dev/null | head -1)" && [[ -n "$q" ]]; then
+    IFS=',' read -r name used total util temp pw <<<"$q"
+    name="$(echo "$name" | sed 's/^ *//; s/NVIDIA //; s/GeForce //')"
+    pct=$((${used// /} * 100 / (${total// /} > 0 ? ${total// /} : 1)))
+    c="$G"; ((pct >= 75)) && c="$Y"; ((pct >= 92)) && c="$R"
+    GPU="$(printf 'GPU %s  VRAM %s%.1f / %.1f GiB (%d%%)%s  load %s%%  %s°C  %s W' "$name" "$c" \
+      "$(awk -v m="${used// /}" 'BEGIN{print m/1024}')" "$(awk -v m="${total// /}" 'BEGIN{print m/1024}')" "$pct" "$N" \
+      "${util// /}" "$(printf '%.0f' "${temp// /}" 2>/dev/null || echo "${temp// /}")" "$(printf '%.0f' "${pw// /}" 2>/dev/null || echo "${pw// /}")")"
+    return
+  fi
+  local f
+  for f in /sys/class/drm/card*/device/mem_info_vram_used; do
+    [[ -r "$f" ]] || continue
+    used="$(cat "$f")"; total="$(cat "${f%_used}_total" 2>/dev/null || echo 0)"
+    ((total > 0)) || continue
+    pct=$((used * 100 / total)); c="$G"; ((pct >= 75)) && c="$Y"; ((pct >= 92)) && c="$R"
+    GPU="$(printf 'GPU (amdgpu)  VRAM %s%.1f / %.1f GiB (%d%%)%s' "$c" "$(awk -v b="$used" 'BEGIN{print b/1073741824}')" \
+      "$(awk -v b="$total" 'BEGIN{print b/1073741824}')" "$pct" "$N")"
+    return
+  done
+  if [[ -e /dev/nvidia0 ]]; then
+    GPU="${D}GPU NVIDIA: VRAM unknown, nvidia-smi missing (run: llama-cpp-build --sync-nvidia)${N}"
+  else
+    GPU=""
+  fi
+}
+
 color_total() { # ms
   awk -v ms="$1" -v g="$G" -v y="$Y" -v r="$R" -v n="$N" \
     'BEGIN { s = ms / 1000; c = (s < 3) ? g : (s < 10) ? y : r; printf "%s%6.1f s%s", c, s, n }'
@@ -187,13 +220,14 @@ color_total() { # ms
 render() {
   local cols lines rows status unauth="" now
   cols="$(tput cols 2>/dev/null || echo 100)"; lines="$(tput lines 2>/dev/null || echo 40)"
-  rows="${ROWS:-$((lines - 12))}"; ((rows < 3)) && rows=3
+  rows="${ROWS:-$((lines - 13))}"; ((rows < 3)) && rows=3
   status="$(cat "$STATE/status" 2>/dev/null || echo '?')"
   now="$(date +%H:%M:%S)"
 
   printf '%sllama-top%s · %s · %s · %s\n' "$B" "$N" "${MODEL:-?}" "$BUILD" "$now"
   printf '%s · %s · status %s\n' "$PROC" "$CFG" \
     "$([[ "$status" == ready ]] && echo "${G}ready${N}" || echo "${Y}${status}${N}")"
+  [[ -n "$GPU" ]] && printf '%s\n' "$GPU"
   if [[ -s "$STATE/unauth" ]]; then
     IFS=$'\t' read -r unauth _ <"$STATE/unauth"
     printf '%srejected requests (bad/missing API key): %s%s\n' "$Y" "$unauth" "$N"
@@ -252,7 +286,7 @@ if ((ONCE)); then
     if [[ "$now" == "$last" ]]; then ((++quiet >= 3)) && break; else quiet=0; fi
     last="$now"
   done
-  proc_update; sleep 0.5; proc_update
+  proc_update; sleep 0.5; proc_update; gpu_update
   render
   exit 0
 fi
@@ -261,6 +295,7 @@ tput smcup 2>/dev/null; tput civis 2>/dev/null
 while :; do
   load_header
   proc_update
+  gpu_update
   frame="$(render)"
   printf '\e[H\e[2J%s' "$frame"
   if read -rsn1 -t 1 key 2>/dev/null; then [[ "$key" == q || "$key" == Q ]] && break; fi
