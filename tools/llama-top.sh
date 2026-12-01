@@ -179,13 +179,61 @@ proc_update() {
   fi
 }
 
-# GPU line: NVIDIA via nvidia-smi, AMD via sysfs. Empty when there is no GPU to show.
-GPU=""
+# GPU line: NVIDIA via nvidia-smi or, in containers without it (NVIDIA's Debian
+# nvidia-smi package is a dummy), a tiny NVML query built here once; AMD via sysfs.
+GPU="" NVQ=""
+NVQ_SRC='/* VRAM/load/temp/power of GPU 0 through NVML, printed like
+   nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw (MiB, W) */
+#include <dlfcn.h>
+#include <stdio.h>
+typedef struct { unsigned long long total, free, used; } mem_t;
+typedef struct { unsigned int gpu, memory; } util_t;
+typedef struct { unsigned int version; unsigned long long total, reserved, free, used; } mem2_t; /* used excludes reserved, like nvidia-smi */
+int main(void) {
+  void *h = dlopen("libnvidia-ml.so.1", RTLD_NOW);
+  if (!h) return 1;
+  int (*init)(void) = dlsym(h, "nvmlInit_v2");
+  int (*byidx)(unsigned, void **) = dlsym(h, "nvmlDeviceGetHandleByIndex_v2");
+  int (*name)(void *, char *, unsigned) = dlsym(h, "nvmlDeviceGetName");
+  int (*mem)(void *, mem_t *) = dlsym(h, "nvmlDeviceGetMemoryInfo");
+  int (*mem2)(void *, mem2_t *) = dlsym(h, "nvmlDeviceGetMemoryInfo_v2");
+  int (*util)(void *, util_t *) = dlsym(h, "nvmlDeviceGetUtilizationRates");
+  int (*temp)(void *, int, unsigned *) = dlsym(h, "nvmlDeviceGetTemperature");
+  int (*power)(void *, unsigned *) = dlsym(h, "nvmlDeviceGetPowerUsage");
+  void *d; char n[96] = "GPU"; mem_t m = {0}; util_t u = {0}; unsigned t = 0, p = 0;
+  if (!init || !byidx || !mem || init() || byidx(0, &d) || mem(d, &m)) return 1;
+  mem2_t m2 = {0}; m2.version = (unsigned)sizeof(mem2_t) | (2u << 24);
+  if (mem2 && !mem2(d, &m2)) { m.used = m2.used; m.total = m2.total; }
+  if (name) name(d, n, sizeof n);
+  if (util) util(d, &u);
+  if (temp) temp(d, 0, &t);
+  if (power) power(d, &p);
+  printf("%s, %llu, %llu, %u, %u, %.2f\n", n, m.used >> 20, m.total >> 20, u.gpu, t, p / 1000.0);
+  return 0;
+}
+'
+nvml_query() {
+  if [[ -z "$NVQ" ]]; then
+    local d f
+    for d in /usr/local/libexec "$STATE"; do
+      f="$d/llama-nvml-query"
+      if [[ -x "$f" ]]; then NVQ="$f"; break; fi
+      if mkdir -p "$d" 2>/dev/null && command -v cc >/dev/null 2>&1 &&
+        printf '%s\n' "$NVQ_SRC" | cc -O2 -x c -o "$f" - -ldl 2>/dev/null; then NVQ="$f"; break; fi
+    done
+    [[ -n "$NVQ" ]] || NVQ=none
+  fi
+  [[ "$NVQ" != none ]] && timeout 2 "$NVQ"
+}
 gpu_update() {
   local q name used total util temp pw pct c
-  if command -v nvidia-smi >/dev/null 2>&1 &&
+  q=""
+  if command -v nvidia-smi >/dev/null 2>&1; then
     q="$(timeout 2 nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw \
-      --format=csv,noheader,nounits 2>/dev/null | head -1)" && [[ -n "$q" ]]; then
+      --format=csv,noheader,nounits 2>/dev/null | head -1)"
+  fi
+  [[ -z "$q" && -e /dev/nvidia0 ]] && q="$(nvml_query 2>/dev/null)"
+  if [[ -n "$q" ]]; then
     IFS=',' read -r name used total util temp pw <<<"$q"
     name="$(echo "$name" | sed 's/^ *//; s/NVIDIA //; s/GeForce //')"
     pct=$((${used// /} * 100 / (${total// /} > 0 ? ${total// /} : 1)))
@@ -206,7 +254,7 @@ gpu_update() {
     return
   done
   if [[ -e /dev/nvidia0 ]]; then
-    GPU="${D}GPU NVIDIA: VRAM unknown, nvidia-smi missing (run: llama-cpp-build --sync-nvidia)${N}"
+    GPU="${D}GPU NVIDIA: VRAM unknown (no nvidia-smi, and NVML could not be queried)${N}"
   else
     GPU=""
   fi
@@ -222,6 +270,8 @@ render() {
   cols="$(tput cols 2>/dev/null || echo 100)"; lines="$(tput lines 2>/dev/null || echo 40)"
   rows="${ROWS:-$((lines - 13))}"; ((rows < 3)) && rows=3
   status="$(cat "$STATE/status" 2>/dev/null || echo '?')"
+  # Start-up line older than the journal backlog: a running service is serving.
+  [[ "$status" == '?' && "$PROC" != *"not running"* ]] && status=ready
   now="$(date +%H:%M:%S)"
 
   printf '%sllama-top%s · %s · %s · %s\n' "$B" "$N" "${MODEL:-?}" "$BUILD" "$now"
